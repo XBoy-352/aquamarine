@@ -293,21 +293,23 @@ std::optional<std::vector<std::pair<uint64_t, bool>>> CDRMRenderer::getModsForFo
     mods.resize(len);
     external.resize(len);
 
-    proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len);
+    if (!proc.eglQueryDmaBufModifiersEXT(egl.display, format, len, mods.data(), external.data(), &len) || len < 0 || len > sc<EGLint>(mods.size())) {
+        backend->log(AQ_LOG_ERROR, std::format("EGL: eglQueryDmaBufModifiersEXT failed for format {}", fourccToName(format)));
+        return std::nullopt;
+    }
+    mods.resize(len);
+    external.resize(len);
 
     std::vector<std::pair<uint64_t, bool>> result;
     result.reserve(mods.size());
 
-    bool linearIsExternal = false;
     for (size_t i = 0; i < mods.size(); ++i) {
-        if (external.at(i) && mods.at(i) == DRM_FORMAT_MOD_LINEAR)
-            linearIsExternal = true;
         result.emplace_back(mods.at(i), external.at(i));
     }
 
     // if the driver doesn't mark linear as external, add it. It's allowed unless the driver says otherwise. (e.g. nvidia)
-    if (!linearIsExternal && std::ranges::find(mods, DRM_FORMAT_MOD_LINEAR) == mods.end())
-        result.emplace_back(DRM_FORMAT_MOD_LINEAR, true);
+    if (std::ranges::find(mods, DRM_FORMAT_MOD_LINEAR) == mods.end())
+        result.emplace_back(DRM_FORMAT_MOD_LINEAR, false);
 
     return result;
 }
@@ -317,15 +319,24 @@ void CDRMRenderer::useProgram(GLuint prog) {
         return;
 
     GLCALL(glUseProgram(prog));
+    m_currentProgram = prog;
 }
 
 bool CDRMRenderer::initDRMFormats() {
     std::vector<EGLint> formats;
 
     EGLint              len = 0;
-    proc.eglQueryDmaBufFormatsEXT(egl.display, 0, nullptr, &len);
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, 0, nullptr, &len) || len <= 0) {
+        backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
+        return false;
+    }
     formats.resize(len);
-    proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len);
+
+    if (!proc.eglQueryDmaBufFormatsEXT(egl.display, len, formats.data(), &len) || len < 0 || len > sc<EGLint>(formats.size())) {
+        backend->log(AQ_LOG_ERROR, "EGL: Failed to query formats");
+        return false;
+    }
+    formats.resize(len);
 
     if (formats.empty()) {
         backend->log(AQ_LOG_ERROR, "EGL: Failed to get formats");
@@ -381,6 +392,11 @@ bool CDRMRenderer::initDRMFormats() {
 }
 
 Aquamarine::CDRMRenderer::~CDRMRenderer() {
+    if (egl.lastBlitSync)
+        proc.eglDestroySyncKHR(egl.display, egl.lastBlitSync);
+    if (egl.lastBlitSyncFD >= 0)
+        close(egl.lastBlitSyncFD);
+
     if (egl.display)
         eglMakeCurrent(egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
 
@@ -656,11 +672,21 @@ CEglContextGuard::CEglContextGuard(const CDRMRenderer& renderer_) : renderer(ren
     savedEGLState.draw    = eglGetCurrentSurface(EGL_DRAW);
     savedEGLState.read    = eglGetCurrentSurface(EGL_READ);
 
-    if (!eglMakeCurrent(renderer.egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, renderer.egl.context))
-        renderer.backend->log(AQ_LOG_WARNING, "CDRMRenderer: setEGL eglMakeCurrent failed");
+    const bool alreadyCurrent = savedEGLState.display == renderer.egl.display && savedEGLState.context == renderer.egl.context && savedEGLState.draw == EGL_NO_SURFACE &&
+        savedEGLState.read == EGL_NO_SURFACE;
+
+    if (!alreadyCurrent) {
+        madeChange = eglMakeCurrent(renderer.egl.display, EGL_NO_SURFACE, EGL_NO_SURFACE, renderer.egl.context);
+
+        if (!madeChange)
+            renderer.backend->log(AQ_LOG_WARNING, "CDRMRenderer: setEGL eglMakeCurrent failed");
+    }
 }
 
 CEglContextGuard::~CEglContextGuard() {
+    if (!madeChange)
+        return; // Skip restore if we didn’t change anything
+
     EGLDisplay dpy = savedEGLState.display ? savedEGLState.display : renderer.egl.display;
 
     // egl can't handle this
@@ -779,9 +805,13 @@ CGLTex CDRMRenderer::glTex(Hyprutils::Memory::CSharedPointer<IBuffer> buffa) {
 
 constexpr GLenum PIXEL_BUFFER_FORMAT = GL_RGBA;
 
-bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format, uint32_t stride) {
+bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuffer> buf, std::span<uint8_t> out, GLenum format, uint32_t stride, int waitFD) {
     CEglContextGuard eglContext(*this);
-    auto             att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
+    // Server-side waits only order commands in the current context, not the blitting GPU's context.
+    if (waitFD >= 0 && !CFileDescriptor::isReadable(waitFD))
+        waitOnSync(waitFD);
+
+    auto att = buf->attachments.get<CDRMRendererBufferOutputAttachment>();
     if (!att || att->renderer != self) {
         att = makeShared<CDRMRendererBufferOutputAttachment>(self, nullptr, 0, 0);
         buf->attachments.add(att);
@@ -1010,7 +1040,10 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
 
         if (!intermediateBuf.empty() && primaryRenderer) {
             // Note: this might modify from's output attachment
-            primaryRenderer->readBuffer(from, intermediateBuf);
+            if (!primaryRenderer->readBuffer(from, intermediateBuf, PIXEL_BUFFER_FORMAT, 0, waitFD)) {
+                backend->log(AQ_LOG_ERROR, "EGL (blit): source readback failed for intermediate buffer");
+                return {};
+            }
         }
     }
 
@@ -1219,7 +1252,7 @@ bool CDRMRenderer::verifyDestinationDMABUF(const SDMABUFAttrs& attrs) {
         if (fmt.modifier != attrs.modifier)
             continue;
 
-        if (fmt.modifier != DRM_FORMAT_INVALID && fmt.external) {
+        if (fmt.modifier != DRM_FORMAT_MOD_INVALID && fmt.external) {
             backend->log(AQ_LOG_ERROR, "EGL (verifyDestinationDMABUF): FAIL, format is external-only");
             return false;
         }

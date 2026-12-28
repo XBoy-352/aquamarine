@@ -9,6 +9,7 @@
 #include <sstream>
 #include <optional>
 #include "Shared.hpp"
+#include "../Props.hpp"
 #include "aquamarine/output/Output.hpp"
 
 using namespace Aquamarine;
@@ -78,14 +79,15 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
         add(c->crtc->id, c->crtc->props.values.active, 1);
         add(c->id, c->props.values.crtc_id, c->crtc->id);
 
-        // A head that has not scanned out yet has no buffer to restate; its
-        // existing plane state carries over untouched, which is what we want.
-        if (c->crtc->primary && c->crtc->primary->front) {
+        // A head that has not scanned out yet, or whose buffer is gone, has nothing to restate;
+        // its existing plane state carries over untouched, which is what we want.
+        const auto FRONT = c->crtc->primary ? c->crtc->primary->front : nullptr;
+        if (FRONT && !FRONT->dead && !FRONT->buffer.expired()) {
             // planeProps reads per-connector state off `conn`, so point it at the
             // head we are restating rather than ours.
             const auto saved = conn;
             conn             = c;
-            planeProps(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange);
+            planeProps(c->crtc->primary, FRONT, c->crtc->id, {}, c->atomic.colorRange);
             conn = saved;
         }
 
@@ -146,6 +148,13 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
         return;
     }
 
+    const auto BUFFER = fb->buffer.lock();
+    if (!BUFFER) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planeProps: buffer for plane {} is gone", plane->id));
+        failed = true;
+        return;
+    }
+
     TRACE(backend->log(AQ_LOG_TRACE,
                        std::format("atomic planeProps: prop blobs: src_x {}, src_y {}, src_w {}, src_h {}, crtc_w {}, crtc_h {}, fb_id {}, crtc_id {}", plane->props.values.src_x,
                                    plane->props.values.src_y, plane->props.values.src_w, plane->props.values.src_h, plane->props.values.crtc_w, plane->props.values.crtc_h,
@@ -154,10 +163,10 @@ void Aquamarine::CDRMAtomicRequest::planeProps(Hyprutils::Memory::CSharedPointer
     // src_ are 16.16 fixed point (lol)
     add(plane->id, plane->props.values.src_x, 0);
     add(plane->id, plane->props.values.src_y, 0);
-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
+    add(plane->id, plane->props.values.src_w, sc<uint64_t>(BUFFER->size.x) << 16U);
+    add(plane->id, plane->props.values.src_h, sc<uint64_t>(BUFFER->size.y) << 16U);
+    add(plane->id, plane->props.values.crtc_w, sc<uint32_t>(BUFFER->size.x));
+    add(plane->id, plane->props.values.crtc_h, sc<uint32_t>(BUFFER->size.y));
     add(plane->id, plane->props.values.fb_id, fb->id);
     add(plane->id, plane->props.values.crtc_id, crtc);
 
@@ -235,6 +244,18 @@ void Aquamarine::CDRMAtomicRequest::addConnector(Hyprutils::Memory::CSharedPoint
             // even when in DS, we should not change the max_bpc to 8, as this will cause a modeset / flicker when going in / out of DS.
             const uint64_t WANTED = STATE.maxBpc ? STATE.maxBpc : connector->maxBpcBounds.at(1);
             newMaxBpc             = std::clamp<uint64_t>(WANTED, connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1));
+
+            // max_bpc is only an upper bound, and lowering it forces a full modeset on some drivers (i915).
+            // Without a mode change, keep a higher value already in place, e.g. the firmware's on takeover.
+            if (!modeDiffers) {
+                uint64_t current = connector->atomic.maxBpc;
+                if (!connector->atomic.propsCached && !getDRMProp(connector->backend->gpu->fd, connector->id, connector->props.values.max_bpc, &current))
+                    current = 0;
+
+                if (current > newMaxBpc && current <= connector->maxBpcBounds.at(1))
+                    newMaxBpc = current;
+            }
+
             if (forceConnProps || connector->atomic.maxBpc != newMaxBpc) {
                 add(connector->id, connector->props.values.max_bpc, newMaxBpc);
                 maxBpcEmitted = true;
@@ -407,7 +428,10 @@ void Aquamarine::CDRMAtomicRequest::rollback(SDRMConnectorCommitData& data) {
     conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         rollbackBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
+    else
+        destroyBlob(data.atomic.modeBlob);
     rollbackBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    rollbackBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
     rollbackBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     rollbackBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
@@ -423,10 +447,28 @@ void Aquamarine::CDRMAtomicRequest::apply(SDRMConnectorCommitData& data) {
     conn->crtc->atomic.ownModeID = true;
     if (data.atomic.blobbed)
         commitBlob(&conn->crtc->atomic.modeID, data.atomic.modeBlob);
+    else
+        destroyBlob(data.atomic.modeBlob);
     commitBlob(&conn->crtc->atomic.gammaLut, data.atomic.gammaLut);
+    commitBlob(&conn->crtc->atomic.degammaLut, data.atomic.degammaLut);
     commitBlob(&conn->crtc->atomic.ctm, data.atomic.ctmBlob);
     commitBlob(&conn->crtc->atomic.hdr, data.atomic.hdrBlob);
     destroyBlob(data.atomic.fbDamage);
+
+    if (data.test)
+        return;
+
+    conn->atomic.maxBpc      = data.atomic.maxBpc;
+    conn->atomic.colorspace  = data.atomic.colorspace;
+    conn->atomic.contentType = data.atomic.contentType;
+    conn->atomic.crtcID      = data.atomic.crtcID;
+    conn->atomic.propsCached = true;
+    conn->atomic.colorRange  = data.outputState.colorRange;
+    conn->atomic.vrrEnabled  = data.enabled && data.mainFB && data.outputState.adaptiveSync;
+    if (conn->output)
+        conn->output->vrrActive = conn->atomic.vrrEnabled;
+    if (data.atomic.ctmd)
+        conn->crtc->atomic.ctmStateKnown = true;
 }
 
 Aquamarine::CDRMAtomicImpl::CDRMAtomicImpl(Hyprutils::Memory::CSharedPointer<CDRMBackend> backend_) : backend(backend_) {
@@ -447,25 +489,6 @@ CUniquePointer<CDRMAtomicRequest> Aquamarine::CDRMAtomicImpl::prepareAsync(SP<SD
     }
 
     return request;
-}
-
-void Aquamarine::CDRMAtomicImpl::finalizeAsync(CDRMAtomicRequest& request, SP<SDRMConnector> connector, SDRMConnectorCommitData& data, bool success) {
-    if (!success) {
-        request.rollback(data);
-        return;
-    }
-
-    request.apply(data);
-    connector->atomic.maxBpc      = data.atomic.maxBpc;
-    connector->atomic.colorspace  = data.atomic.colorspace;
-    connector->atomic.contentType = data.atomic.contentType;
-    connector->atomic.crtcID      = data.atomic.crtcID;
-    connector->atomic.propsCached = true;
-    connector->atomic.colorRange  = data.outputState.colorRange;
-    connector->atomic.vrrEnabled  = data.outputState.adaptiveSync;
-    connector->output->vrrActive  = data.outputState.adaptiveSync;
-    if (data.atomic.ctmd)
-        connector->crtc->atomic.ctmStateKnown = true;
 }
 
 bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPointer<SDRMConnector> connector, SDRMConnectorCommitData& data) {
@@ -554,7 +577,11 @@ bool Aquamarine::CDRMAtomicImpl::prepareConnector(Hyprutils::Memory::CSharedPoin
         if (!connector->props.values.hdr_output_metadata)
             connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to commit hdr metadata: no HDR_OUTPUT_METADATA prop support");
         else {
-            if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.hdrMetadata.value(), sizeof(hdr_output_metadata), &data.atomic.hdrBlob)) {
+            const bool validHDR = data.hdrMetadata->hdmi_metadata_type1.eotf != 0 || data.hdrMetadata->hdmi_metadata_type1.max_display_mastering_luminance != 0;
+            if (!validHDR) {
+                data.atomic.hdrBlob = 0;
+                data.atomic.hdrd    = true;
+            } else if (drmModeCreatePropertyBlob(connector->backend->gpu->fd, &data.hdrMetadata.value(), sizeof(hdr_output_metadata), &data.atomic.hdrBlob)) {
                 connector->backend->backend->log(AQ_LOG_ERROR, "atomic drm: failed to create a hdr metadata blob");
                 data.atomic.hdrBlob = 0;
                 data.atomic.hdrd    = false;
@@ -606,7 +633,8 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
     if (!data.blocking && !data.test)
         flags |= DRM_MODE_ATOMIC_NONBLOCK;
 
-    bool ok = request.commit(flags);
+    bool                             ok = request.commit(flags);
+    std::optional<CDRMAtomicRequest> retry;
 
     // If the commit failed and max_bpc was actually emitted in this request, retry
     // without it. Some drivers (notably amdgpu on eDP panels) reject atomic commits
@@ -616,52 +644,18 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
     if (!ok && data.atomic.maxBpcEmitted && !connector->maxBpcFailed) {
         connector->backend->backend->log(AQ_LOG_WARNING, "drm: atomic commit failed with max_bpc set, retrying without max_bpc");
 
-        // Re-build the request without max_bpc (addConnector checks maxBpcFailed
-        // and will skip the max_bpc property). The property blobs created in
-        // prepareConnector() are reused as-is, so we must NOT roll back the
-        // original request here or request2 would submit already-destroyed blob
-        // IDs. Blob cleanup is handled by request2.apply()/rollback() below.
-        // maxBpcFailed is latched here so addConnector omits the property, then
-        // cleared on retry failure so a transient error does not permanently
-        // disable max_bpc for this connector.
-        connector->maxBpcFailed   = true;
-        data.atomic.maxBpc        = 0;
-        data.atomic.maxBpcEmitted = false;
-
-        CDRMAtomicRequest request2(backend);
-        request2.addConnector(connector, data);
-
-        ok = request2.commit(flags);
-
-        if (ok) {
-            request2.apply(data);
-            if (!data.test) {
-                connector->atomic.maxBpc      = data.atomic.maxBpc;
-                connector->atomic.colorspace  = data.atomic.colorspace;
-                connector->atomic.contentType = data.atomic.contentType;
-                connector->atomic.crtcID      = data.atomic.crtcID;
-                connector->atomic.propsCached = true;
-                connector->atomic.colorRange  = data.outputState.colorRange;
-                if (data.atomic.ctmd)
-                    connector->crtc->atomic.ctmStateKnown = true;
-
-                if (data.mainFB && data.enabled && (flags & DRM_MODE_PAGE_FLIP_EVENT))
-                    connector->sched.onFrameSubmitted();
-            }
-        } else {
+        // Reuse the staged blobs; rolling back the original request here would
+        // destroy them before the retry can submit them. Latch the workaround
+        // only if dropping max_bpc actually helps.
+        connector->maxBpcFailed = true;
+        retry.emplace(backend);
+        retry->addConnector(connector, data);
+        ok = retry->commit(flags);
+        if (!ok)
             connector->maxBpcFailed = false;
-            request2.rollback(data);
-        }
-
-        return ok;
-    }
-
-    // A modeset the driver rejects may still be reachable if every head is
-    // modeset together, since display resources are allocated globally. Retry
-    // once that way before letting the caller fall back to a lesser mode.
-    // See CDRMAtomicRequest::restateConnectors.
-    std::optional<CDRMAtomicRequest> retry;
-    if (!ok && data.modeset) {
+    } else if (!ok && data.modeset) {
+        // Display resources are allocated globally, so retry with every head
+        // restated before letting the caller fall back to a lesser mode.
         retry.emplace(backend);
         retry->addConnector(connector, data);
         if (retry->restateConnectors(connector)) {
@@ -677,25 +671,11 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
             retry.reset();
     }
 
-    // whichever request the kernel accepted owns the blob bookkeeping
-    CDRMAtomicRequest& applied = retry.has_value() ? *retry : request;
-
-    if (ok) {
-        applied.apply(data);
-        if (!data.test) {
-            // remember which connector_state values the kernel last accepted so the
-            // next page-flip can skip emitting unchanged ones (see #265).
-            connector->atomic.maxBpc      = data.atomic.maxBpc;
-            connector->atomic.colorspace  = data.atomic.colorspace;
-            connector->atomic.contentType = data.atomic.contentType;
-            connector->atomic.crtcID      = data.atomic.crtcID;
-            connector->atomic.propsCached = true;
-            connector->atomic.colorRange  = data.outputState.colorRange;
-            if (data.atomic.ctmd)
-                connector->crtc->atomic.ctmStateKnown = true;
-        }
-    } else
-        applied.rollback(data);
+    auto& completed = retry ? *retry : request;
+    if (ok)
+        completed.apply(data);
+    else
+        completed.rollback(data);
 
     return ok;
 }
