@@ -853,25 +853,43 @@ bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuf
     return true;
 }
 
-static bool waitOnSyncFD(int fd) {
+static int waitOnSyncFD(int fd, short* outRevents = nullptr) {
     pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
     while (true) {
         const int RET = poll(&pfd, 1, 1000);
-        if (RET >= 0)
-            return RET > 0;
-        if (errno != EINTR)
-            return false;
+        if (RET < 0 && errno == EINTR)
+            continue;
+        if (outRevents)
+            *outRevents = pfd.revents;
+        if (RET < 0)
+            return -1;
+        if (RET == 0)
+            return 1; // timed out
+        if (pfd.revents & (POLLERR | POLLNVAL))
+            return -2;
+        return 0;
     }
 }
 
 void CDRMRenderer::waitOnSync(int fd) {
     TRACE(backend->log(AQ_LOG_TRACE, std::format("EGL (waitOnSync): attempting to wait on fd {}", fd)));
 
+    const auto pollFallback = [&]() {
+        short     revents = 0;
+        const int RES     = waitOnSyncFD(fd, &revents);
+        if (RES == 1)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback timed out after 1000ms on fd {}", fd));
+        else if (RES == -1)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback failed on fd {}: {}", fd, strerror(errno)));
+        else if (RES == -2)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback got error revents 0x{:x} on fd {}", revents, fd));
+    };
+
     std::array<EGLint, 3> attribs;
     int                   dupFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dupFd < 0) {
         backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to dup fd for wait");
-        waitOnSyncFD(fd);
+        pollFallback();
         return;
     }
 
@@ -884,7 +902,7 @@ void CDRMRenderer::waitOnSync(int fd) {
         TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to create an egl sync for explicit"));
         if (dupFd >= 0)
             close(dupFd);
-        waitOnSyncFD(fd);
+        pollFallback();
         return;
     }
 
@@ -894,7 +912,7 @@ void CDRMRenderer::waitOnSync(int fd) {
             TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to destroy sync"));
 
         TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to wait on the sync object"));
-        waitOnSyncFD(fd);
+        pollFallback();
         return;
     }
 

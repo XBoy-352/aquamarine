@@ -2553,6 +2553,11 @@ void Aquamarine::CDRMOutput::setCursorVisible(bool visible) {
     scheduleFrame(AQ_SCHEDULE_CURSOR_VISIBLE);
 }
 
+static bool mgpuNoExplicit() {
+    static const bool NO_EXPLICIT = envEnabled("AQ_MGPU_NO_EXPLICIT");
+    return NO_EXPLICIT;
+}
+
 bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapshot& snapshot, SDRMConnectorCommitData& data, Hyprutils::OS::CFileDescriptor& mgpuFence,
                                                     bool& mgpuAcquired, bool& requiresSync) {
     const auto& STATE = snapshot.state();
@@ -2564,8 +2569,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
 
     SP<CDRMFB> drmFB;
     if (backend->shouldBlit()) {
-        static const bool NO_EXPLICIT = envEnabled("AQ_MGPU_NO_EXPLICIT");
-        if (NO_EXPLICIT || !supportsExplicit) {
+        if (mgpuNoExplicit() || !supportsExplicit) {
             requiresSync = true;
             return false;
         }
@@ -2623,6 +2627,9 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         }
 
         if (!BLIT.syncFD) {
+            // blit() already fell back to glFinish(); fall back to the sync commit path
+            // (which will re-blit because the async helper doesn't transfer mgpu buffer ownership).
+            backend->log(AQ_LOG_DEBUG, "drm: Asynchronous mGPU blit returned no sync fd, falling back to sync commit");
             requiresSync = true;
             return false;
         }
@@ -2887,8 +2894,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
             if (!NEWAQBUF)
                 return false;
 
-            static const bool NO_EXPLICIT   = envEnabled("AQ_MGPU_NO_EXPLICIT");
-            const bool        WANT_EXPLICIT = !NO_EXPLICIT && supportsExplicit;
+            const bool WANT_EXPLICIT = !mgpuNoExplicit() && supportsExplicit;
 
             SP<Aquamarine::CDRMRenderer> primaryRenderer;
             if (backend->primary)
@@ -2928,8 +2934,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                 if (!NEWAQBUF)
                     return false;
 
-                static const bool NO_EXPLICIT   = envEnabled("AQ_MGPU_NO_EXPLICIT");
-                const bool        WANT_EXPLICIT = !NO_EXPLICIT && supportsExplicit;
+                const bool WANT_EXPLICIT = !mgpuNoExplicit() && supportsExplicit;
 
                 auto blitResult = primaryRenderer->blit(STATE.buffer, NEWAQBUF, nullptr,
                                                         (COMMITTED & COutputState::eOutputStateProperties::AQ_OUTPUT_STATE_EXPLICIT_IN_FENCE) ? STATE.explicitInFence : -1,
