@@ -2,8 +2,10 @@
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
+#include <poll.h>
 #include <unistd.h>
 #include "Math.hpp"
 #include "Shared.hpp"
@@ -851,13 +853,43 @@ bool             CDRMRenderer::readBuffer(Hyprutils::Memory::CSharedPointer<IBuf
     return true;
 }
 
+static int waitOnSyncFD(int fd, short* outRevents = nullptr) {
+    pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+    while (true) {
+        const int RET = poll(&pfd, 1, 1000);
+        if (RET < 0 && errno == EINTR)
+            continue;
+        if (outRevents)
+            *outRevents = pfd.revents;
+        if (RET < 0)
+            return -1;
+        if (RET == 0)
+            return 1; // timed out
+        if (pfd.revents & (POLLERR | POLLNVAL))
+            return -2;
+        return 0;
+    }
+}
+
 void CDRMRenderer::waitOnSync(int fd) {
     TRACE(backend->log(AQ_LOG_TRACE, std::format("EGL (waitOnSync): attempting to wait on fd {}", fd)));
+
+    const auto pollFallback = [&]() {
+        short     revents = 0;
+        const int RES     = waitOnSyncFD(fd, &revents);
+        if (RES == 1)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback timed out after 1000ms on fd {}", fd));
+        else if (RES == -1)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback failed on fd {}: {}", fd, strerror(errno)));
+        else if (RES == -2)
+            backend->log(AQ_LOG_WARNING, std::format("EGL (waitOnSync): poll fallback got error revents 0x{:x} on fd {}", revents, fd));
+    };
 
     std::array<EGLint, 3> attribs;
     int                   dupFd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
     if (dupFd < 0) {
         backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to dup fd for wait");
+        pollFallback();
         return;
     }
 
@@ -870,6 +902,7 @@ void CDRMRenderer::waitOnSync(int fd) {
         TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to create an egl sync for explicit"));
         if (dupFd >= 0)
             close(dupFd);
+        pollFallback();
         return;
     }
 
@@ -879,6 +912,7 @@ void CDRMRenderer::waitOnSync(int fd) {
             TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to destroy sync"));
 
         TRACE(backend->log(AQ_LOG_TRACE, "EGL (waitOnSync): failed to wait on the sync object"));
+        pollFallback();
         return;
     }
 
@@ -970,7 +1004,7 @@ void CDRMRenderer::clearBuffer(IBuffer* buf) {
     proc.eglDestroyImageKHR(egl.display, rboImage);
 }
 
-CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, SP<CDRMRenderer> primaryRenderer, int waitFD) {
+CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, SP<CDRMRenderer> primaryRenderer, int waitFD, bool exportSync) {
     if (!from || !to) {
         backend->log(AQ_LOG_ERROR, "EGL (blit): null source or destination buffer");
         return {};
@@ -1207,12 +1241,20 @@ CDRMRenderer::SBlitResult CDRMRenderer::blit(SP<IBuffer> from, SP<IBuffer> to, S
 
     // get an explicit sync fd for the secondary gpu.
     // when we pass buffers between gpus we should always use explicit sync,
-    // as implicit is not guaranteed at all
-    int explicitFD = recreateBlitSync();
-
-    // without a fence nothing guarantees the blit was even submitted
-    if (explicitFD < 0)
+    // as implicit is not guaranteed at all.
+    // if no explicit fence can be exported (or the caller won't attach one to KMS),
+    // drain the blit on the GPU so KMS cannot scan out the destination mid-draw.
+    int explicitFD = exportSync ? recreateBlitSync() : -1;
+    if (explicitFD == -1) {
+        if (exportSync) {
+            static bool warned = false;
+            if (!warned) {
+                backend->log(AQ_LOG_WARNING, "EGL (blit): failed to export explicit fence, falling back to CPU glFinish()");
+                warned = true;
+            }
+        }
         GLCALL(glFinish());
+    }
 
     GLCALL(glBindFramebuffer(GL_FRAMEBUFFER, 0));
     GLCALL(glBindRenderbuffer(GL_RENDERBUFFER, 0));
